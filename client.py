@@ -15,8 +15,6 @@ class HangmanClient:
     """Player actions and server replies. window.py handles the screen."""
 
     def __init__(self, root):
-        # Set up the starting values, build the window, and start checking for server messages.
-        # Also: pressing a letter key counts as a guess, and closing the window leaves cleanly.
         self.root = root
         self.sock = None            # None while disconnected
         self.inbox = queue.Queue()  # Messages from the background thread
@@ -32,13 +30,19 @@ class HangmanClient:
         root.bind("<Key>", self.on_key_press)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    # ---------- connection ----------
+    # ==========================================================
+    #  CONNECTING TO THE SERVER
+    # ==========================================================
+
     def connect(self):
-        # Runs when the player clicks Connect.
-        # 1. Read Host, Port and nickname from the boxes, e.g. 127.0.0.1, 5050, "Ana".
-        # 2. Open a TCP connection to the server (shows an error if the server is off).
-        # 3. Start a background thread that listens for server messages.
-        # 4. Send {"action": "join", "name": "Ana"} to enter the game.
+        """
+        Runs when the player clicks Connect.
+
+        1. Read Host, Port and nickname, e.g. 127.0.0.1, 5050, "Ana"
+        2. Open a TCP connection to the server
+        3. Start a background thread that listens for server messages
+        4. Send {"action": "join", "name": "Ana"}
+        """
         if self.sock:
             return
         host = self.window.host_entry.get().strip()
@@ -54,7 +58,7 @@ class HangmanClient:
             return
 
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # AF_INET = IPv4, SOCK_STREAM = TCP
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # IPv4 + TCP
             sock.connect((host, port))
         except OSError as err:
             messagebox.showerror("Connection Failed", f"Could not connect to {host}:{port}\n\n{err}\n\n"
@@ -63,44 +67,11 @@ class HangmanClient:
 
         self.sock, self.name = sock, name
         self.window.show_connected(name)
-        # Wait for server messages on a separate thread so the window doesn't freeze
         threading.Thread(target=self.listen, args=(sock,), daemon=True).start()
         self.send({"action": "join", "name": name})
 
-    def listen(self, sock):
-        """(Background thread) Wait for messages so the window never freezes."""
-        # Each line from the server is one message. Put it in the queue (inbox) for the
-        # main thread to handle. When the connection ends, put None so the main thread knows.
-        try:
-            with sock.makefile("r", encoding="utf-8") as reader:
-                for line in reader:
-                    # Only the main thread may touch the window, so pass messages through a queue
-                    self.inbox.put((sock, json.loads(line)))
-        except (OSError, ValueError):
-            pass
-        self.inbox.put((sock, None))  # None means the connection ended
-
-    def check_inbox(self):
-        # Runs every 50 ms on the main (window) thread.
-        # Takes each waiting message out of the queue and acts on it:
-        # - None         = connection lost, go back to the start screen
-        # - "join_error" = server refused us (e.g. name taken), show why
-        # - "state"      = redraw the game with the new info
-        while not self.inbox.empty():
-            sock, message = self.inbox.get()
-            if sock is not self.sock:
-                continue  # Left over from an old connection
-            if message is None:
-                self.disconnect("Lost connection to the server.")
-            elif message["type"] == "join_error":
-                self.disconnect(message["message"])
-            elif message["type"] == "state":
-                self.update(message)
-        self.root.after(50, self.check_inbox)  # Check the queue again in 50 ms
-
     def send(self, data):
-        # Send one message to the server, e.g. {"action": "guess", "letter": "A"}.
-        # If sending fails, the server is gone, so disconnect.
+        """Send one message, e.g. {"action": "guess", "letter": "A"}."""
         if self.sock:
             try:
                 send_json(self.sock, data)
@@ -108,9 +79,7 @@ class HangmanClient:
                 self.disconnect("Lost connection to the server.")
 
     def disconnect(self, reason=""):
-        # Closes the connection and goes back to the start screen.
-        # shutdown() also wakes up the background thread that is waiting for messages,
-        # so it can stop.
+        """Close the connection and go back to the start screen."""
         if self.sock:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)  # Wakes up the background thread
@@ -122,51 +91,58 @@ class HangmanClient:
         self.window.show_disconnected(self.name, reason)
 
     def leave(self):
-        # Tell the server we're leaving, then close the connection.
         self.send({"action": "disconnect"})
         self.disconnect()
 
     def on_close(self):
-        # Runs when the window's X button is clicked: leave the game, then close the window.
+        """The window's X button was clicked."""
         self.leave()
         self.root.destroy()
 
-    # ---------- player actions ----------
-    def on_key_press(self, event):
-        # Typing a letter on the keyboard counts as a guess
-        # (but not while typing in the Host or Port box).
-        if self.root.focus_get() not in (self.window.host_entry, self.window.port_entry):
-            letter = event.char.upper()
-            if len(letter) == 1 and letter.isalpha():
-                self.guess(letter)
+    # ==========================================================
+    #  RECEIVING MESSAGES
+    # ==========================================================
 
-    def guess(self, letter):
-        # Only send the guess while we're still playing this round.
-        # The server does the real checking (right, wrong, or invalid).
-        if self.status == "playing":
-            self.send({"action": "guess", "letter": letter})
+    def listen(self, sock):
+        """
+        (Background thread) Wait for messages so the window never freezes.
 
-    def click_letter(self, letter):
-        # Clicking a letter key on the screen. Letters already used do nothing.
-        if letter not in self.guessed:  # Used keys on screen do nothing
-            self.guess(letter)
+        Only the main thread may touch the window, so each message goes
+        into a queue (self.inbox). None means the connection ended.
+        """
+        try:
+            with sock.makefile("r", encoding="utf-8") as reader:
+                for line in reader:
+                    self.inbox.put((sock, json.loads(line)))
+        except (OSError, ValueError):
+            pass
+        self.inbox.put((sock, None))  # None means the connection ended
 
-    def next_round(self):
-        # Ask the server for a new word. Only allowed once the current round is over.
-        if not self.sock:
-            return
-        if not self.round_over:
-            self.window.warn_round_running()
-            return
-        self.window.scene.stop_confetti()
-        self.send({"action": "new_game"})
+    def check_inbox(self):
+        """
+        (Main thread) Every 50 ms, handle the messages waiting in the queue.
 
-    # ---------- server replies ----------
+            None          ->  connection lost
+            "join_error"  ->  server refused us, e.g. name taken
+            "state"       ->  redraw the game
+        """
+        while not self.inbox.empty():
+            sock, message = self.inbox.get()
+            if sock is not self.sock:
+                continue  # Left over from an old connection
+            if message is None:
+                self.disconnect("Lost connection to the server.")
+            elif message["type"] == "join_error":
+                self.disconnect(message["message"])
+            elif message["type"] == "state":
+                self.update(message)
+        self.root.after(50, self.check_inbox)
+
     def update(self, state):
-        # Handles a new game state from the server.
-        # 1. Save the status, round info and guessed letters.
-        # 2. When a round ends, count it once in our own score (wins, losses, streak).
-        # 3. Redraw the screen, and show confetti if we just won.
+        """
+        Show a new game state from the server.
+        When a round ends, count it once in our score (wins, losses, streak).
+        """
         self.status = state["status"]
         self.round_over = state["round_over"]
         self.guessed = state["guessed_letters"]
@@ -187,6 +163,36 @@ class HangmanClient:
             self.window.scene.stop_confetti()
         elif new_win:
             self.window.scene.start_confetti()
+
+    # ==========================================================
+    #  PLAYER ACTIONS
+    # ==========================================================
+
+    def on_key_press(self, event):
+        """Typing a letter guesses it (except while typing in Host or Port)."""
+        if self.root.focus_get() not in (self.window.host_entry, self.window.port_entry):
+            letter = event.char.upper()
+            if len(letter) == 1 and letter.isalpha():
+                self.guess(letter)
+
+    def guess(self, letter):
+        """Send a guess. The server decides if it's right, wrong, or invalid."""
+        if self.status == "playing":
+            self.send({"action": "guess", "letter": letter})
+
+    def click_letter(self, letter):
+        if letter not in self.guessed:  # Used keys on screen do nothing
+            self.guess(letter)
+
+    def next_round(self):
+        """Ask for a new word. Only allowed once the current round is over."""
+        if not self.sock:
+            return
+        if not self.round_over:
+            self.window.warn_round_running()
+            return
+        self.window.scene.stop_confetti()
+        self.send({"action": "new_game"})
 
 
 if __name__ == "__main__":
