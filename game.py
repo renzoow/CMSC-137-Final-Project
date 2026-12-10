@@ -17,6 +17,8 @@ WORDS += [("ROUTER", "Hardware"), ("SWITCH", "Hardware"), ("FIREWALL", "Security
 
 
 class Player:
+    # One connected player: their connection (conn), name, total wins,
+    # and their own progress this round (letters guessed, lives left, status).
     def __init__(self, conn, name):
         self.conn = conn
         self.name = name
@@ -26,6 +28,7 @@ class Player:
         self.status = "waiting"  # "playing", "won", "lost", or "waiting"
 
     def reset(self):
+        # Clear this player's progress for a new round: no letters guessed, all 6 lives back.
         self.guessed = []
         self.attempts = MAX_ATTEMPTS
         self.status = "playing"
@@ -33,6 +36,10 @@ class Player:
 
 class GameRoom:
     """One shared secret word per round; players race to guess it."""
+    # The whole game lives here, shared by all players.
+    # Everyone guesses the SAME word, but each player has their own guesses and lives.
+    # Example: the word is "PORT". Ana guessed P and O, Ben guessed T.
+    # Ana sees "P O _ _" and Ben sees "_ _ _ T".
 
     def __init__(self):
         self.lock = threading.RLock()  # Only one thread may change the game at a time
@@ -43,6 +50,13 @@ class GameRoom:
 
     def add_player(self, conn, name):
         """Returns (player, None) or (None, error message)."""
+        # Lets a new player into the room.
+        # 1. Clean up the name and check it: not empty, max 12 characters,
+        #    and not already taken ("ana" and "Ana" count as the same name).
+        # 2. Check the room is not full (max 6 players).
+        # 3. First player in? Start round 1. Otherwise join the round that is running
+        #    (or wait for Next Round if the round just ended).
+        # 4. Tell everyone "<name> joined the game."
         name = " ".join(str(name or "").split())
         if not name:
             return None, "Please enter a name."
@@ -71,6 +85,9 @@ class GameRoom:
             return player, None
 
     def remove_player(self, player):
+        # Takes a player out when they quit or lose connection.
+        # If the round is still running but nobody left is still playing, end the round,
+        # or the game would wait forever.
         with self.lock:
             self.players.remove(player)
             self.event = f"{player.name} left the game."
@@ -80,9 +97,12 @@ class GameRoom:
             self.broadcast()
 
     def anyone_playing(self):
+        # True if at least one player still has lives left and hasn't finished the round.
         return any(p.status == "playing" for p in self.players)
 
     def start_round(self):
+        # Picks a new secret word (never the same as last round)
+        # and gives every player a fresh start.
         self.word, self.category = random.choice([w for w in WORDS if w[0] != self.word])
         self.round += 1
         self.round_over = False
@@ -92,6 +112,10 @@ class GameRoom:
         print(f"[SERVER] Round {self.round} started (word: {self.word})")
 
     def finish_round(self, winner=None):
+        # Ends the round.
+        # - With a winner: the winner gets +1 win, everyone else is marked "lost".
+        # - No winner (everyone ran out of lives): everyone is marked "lost".
+        # Everyone is told what the word was.
         self.round_over = True
         self.event = f"{winner.name} guessed the word first!" if winner else "Nobody guessed the word."
         for p in self.players:
@@ -105,6 +129,8 @@ class GameRoom:
         print(f"[SERVER] Round {self.round} over. Winner: {winner.name if winner else 'nobody'}")
 
     def next_round(self, player):
+        # Runs when a player clicks Next Round.
+        # Only works after the round ends, so no one can skip a round in progress.
         with self.lock:
             if not self.round_over:
                 player.message = "The round is still in progress!"
@@ -115,6 +141,11 @@ class GameRoom:
             self.broadcast()
 
     def check_guess(self, player, letter):
+        # Checks one letter a player guessed.
+        # - Bad guess ("5", "AB", or a letter already tried): show a message, no life lost.
+        # - Wrong letter: lose 1 life (6 to start). At 0 lives the player is out for this round.
+        # - Right letter: it shows up in the word, e.g. "_ O _ _" after guessing O in "PORT".
+        # - Every letter found: this player wins the round and gets +1 win.
         with self.lock:
             letter = str(letter).strip().upper()
 
@@ -127,7 +158,7 @@ class GameRoom:
                 error = "Invalid input. Enter a single letter (A-Z)."
             elif letter in player.guessed:
                 error = f"You already guessed '{letter}'. Try another."
-            if error:
+            if error:  # Bad guess (e.g. "5", or "A" twice) costs no life
                 player.message = error
                 self.send_state(player)
                 return
@@ -141,7 +172,7 @@ class GameRoom:
                     player.message = "You're out of attempts! Waiting for the others..."
                     if not self.anyone_playing():
                         self.finish_round()
-            elif set(self.word) <= set(player.guessed):
+            elif set(self.word) <= set(player.guessed):  # Found every letter, e.g. "PORT" after P, O, R, T
                 self.finish_round(player)
             else:
                 player.message = f"Nice! '{letter}' is in the word."
@@ -149,6 +180,11 @@ class GameRoom:
 
     def send_state(self, player):
         """Send one player their view of the game. The secret word stays here."""
+        # Builds a message like:
+        #   {"type": "state", "masked_word": "P _ _ T", "attempts_remaining": 4, "players": [...], ...}
+        # Each player gets their own version (their own guesses and lives).
+        # The secret word itself is not in it while the round is running,
+        # so no one can cheat by reading the network data.
         letters = set(self.word)
         state = {
             "type": "state",
@@ -171,5 +207,6 @@ class GameRoom:
             pass  # That player's own thread will notice the broken connection
 
     def broadcast(self):
+        # Send every player their updated view. Called after anything changes.
         for p in self.players:
             self.send_state(p)
