@@ -1,4 +1,4 @@
-"""The screen: builds the widgets and redraws them."""
+"""The screen: builds the widgets and updates them."""
 
 import tkinter as tk
 
